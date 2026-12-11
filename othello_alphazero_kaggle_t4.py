@@ -16,6 +16,7 @@ import math
 import multiprocessing as mp
 import os
 import random
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -62,12 +63,14 @@ class TrainConfig:
     lr_min: float = 1e-4
     weight_decay: float = 1e-4
 
-    # Evaluation & Export
+    # Evaluation, Resumable Checkpointing & Export
     eval_every_iters: int = 3
     eval_games_per_opponent: int = 40
     output_dir: str = "/kaggle/working" if os.path.exists("/kaggle/working") else "."
     model_pth_name: str = "othello_model_final.pth"
     model_onnx_name: str = "othello_model_final.onnx"
+    checkpoint_name: str = "checkpoint_state.pt"
+    resume_from_path: Optional[str] = None
 
 
 # =============================================================================
@@ -413,28 +416,63 @@ def _generate_teacher_game_worker(args: Tuple[int, int, int]) -> List[Tuple[np.n
 
 
 def run_warmstart_generation(cfg: TrainConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    num_workers = max(1, min(mp.cpu_count(), 8))
-    print(
-        f"[Stage 1] Generating {cfg.warmstart_games} teacher games "
-        f"(depth={cfg.warmstart_depth}, endgame={cfg.warmstart_endgame_empties}) "
-        f"using {num_workers} CPU workers..."
-    )
-    t0 = time.time()
+    num_workers = max(1, min(os.cpu_count() or 1, 8))
     tasks = [
         (cfg.seed + i * 7919, cfg.warmstart_depth, cfg.warmstart_endgame_empties)
         for i in range(cfg.warmstart_games)
     ]
+    can_fork = os.name != "nt" and "fork" in mp.get_all_start_methods()
+    worker_mod = sys.modules.get(_generate_teacher_game_worker.__module__)
+    worker_file = getattr(worker_mod, "__file__", None)
+    can_spawn = (
+        not can_fork
+        and num_workers > 1
+        and _generate_teacher_game_worker.__module__ != "__main__"
+        and isinstance(worker_file, str)
+        and os.path.isfile(worker_file)
+    )
+
+    mode = "fork" if (can_fork and num_workers > 1) else "spawn" if can_spawn else "sequential"
+    print(
+        f"[Stage 1] Generating {cfg.warmstart_games} teacher games "
+        f"(depth={cfg.warmstart_depth}, endgame={cfg.warmstart_endgame_empties}) "
+        f"using {num_workers if mode != 'sequential' else 1} CPU worker(s) [{mode}]...",
+        flush=True,
+    )
+    t0 = time.time()
     all_samples: List[Tuple[np.ndarray, np.ndarray, float]] = []
-    with mp.Pool(num_workers) as pool:
-        for game_samples in pool.imap_unordered(_generate_teacher_game_worker, tasks, chunksize=32):
-            all_samples.extend(game_samples)
+    report_every = max(1, cfg.warmstart_games // 8)
+
+    if mode in ("fork", "spawn"):
+        ctx = mp.get_context(mode)
+        with ctx.Pool(num_workers) as pool:
+            for idx_done, game_samples in enumerate(
+                pool.imap_unordered(_generate_teacher_game_worker, tasks, chunksize=32), start=1
+            ):
+                all_samples.extend(game_samples)
+                if idx_done % report_every == 0 or idx_done == cfg.warmstart_games:
+                    print(
+                        f"  [Stage 1] {idx_done}/{cfg.warmstart_games} games "
+                        f"({len(all_samples):,} states, {time.time() - t0:.1f}s)",
+                        flush=True,
+                    )
+    else:
+        for idx_done, task in enumerate(tasks, start=1):
+            all_samples.extend(_generate_teacher_game_worker(task))
+            if idx_done % report_every == 0 or idx_done == cfg.warmstart_games:
+                print(
+                    f"  [Stage 1] {idx_done}/{cfg.warmstart_games} games "
+                    f"({len(all_samples):,} states, {time.time() - t0:.1f}s)",
+                    flush=True,
+                )
 
     boards = np.stack([s[0] for s in all_samples]).astype(np.float32)
     policies = np.stack([s[1] for s in all_samples]).astype(np.float32)
     values = np.array([s[2] for s in all_samples], dtype=np.float32)
     print(
         f"[Stage 1] Generated {len(boards):,} unique teacher states in {time.time() - t0:.1f}s "
-        f"({len(boards) * 8:,} effective views with 8x D4 symmetry)."
+        f"({len(boards) * 8:,} effective views with 8x D4 symmetry).",
+        flush=True,
     )
     return boards, policies, values
 
@@ -738,6 +776,11 @@ def generate_self_play_games(
                 all_samples.append((planes, pi, winner * p_sign))
 
         total_games_done += wave_size
+        print(
+            f"    Wave {wave + 1}/{num_waves}: {total_games_done}/{cfg.games_per_iter} games "
+            f"({len(all_samples):,} states)",
+            flush=True,
+        )
 
     return all_samples
 
@@ -887,36 +930,138 @@ def export_model_onnx(model: nn.Module, onnx_path: str) -> None:
         torch.onnx.export(model_cpu, dummy_input, onnx_path, **export_kwargs)
 
 
+def save_resume_checkpoint(
+    ckpt_path: str,
+    model: nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    scheduler: Optional[torch.optim.lr_scheduler.LRScheduler],
+    warmstart_done: bool,
+    completed_iter: int,
+    best_eval_score: float,
+    replay_boards: deque[np.ndarray],
+    replay_policies: deque[np.ndarray],
+    replay_values: deque[np.ndarray],
+) -> None:
+    """Atomically saves full resumable training state (model, opt, scheduler, replay buffer)."""
+    if len(replay_boards) > 0:
+        b_arr = np.stack(list(replay_boards)).astype(np.uint8)
+        p_arr = np.stack(list(replay_policies)).astype(np.float16)
+        v_arr = np.array(list(replay_values), dtype=np.float32)
+    else:
+        b_arr = np.empty((0, 2, 8, 8), dtype=np.uint8)
+        p_arr = np.empty((0, 64), dtype=np.float16)
+        v_arr = np.empty((0,), dtype=np.float32)
+
+    payload = {
+        "warmstart_done": bool(warmstart_done),
+        "completed_iter": int(completed_iter),
+        "best_eval_score": float(best_eval_score),
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+        "replay_boards": torch.from_numpy(b_arr),
+        "replay_policies": torch.from_numpy(p_arr),
+        "replay_values": torch.from_numpy(v_arr),
+    }
+    tmp_path = ckpt_path + ".tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, ckpt_path)
+
+
+def _restore_checkpoint_if_present(
+    cfg: TrainConfig,
+    ckpt_default_path: str,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    device: torch.device,
+    replay_boards: deque[np.ndarray],
+    replay_policies: deque[np.ndarray],
+    replay_values: deque[np.ndarray],
+) -> Tuple[bool, int, float]:
+    """Loads explicit or auto-detected resumable checkpoint if available."""
+    candidate = cfg.resume_from_path if cfg.resume_from_path else ckpt_default_path
+    if not candidate or not os.path.exists(candidate):
+        return False, 0, -1.0
+
+    ckpt = torch.load(candidate, map_location=device, weights_only=True)
+    model.load_state_dict(ckpt["model_state_dict"])
+    if ckpt.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if ckpt.get("scheduler_state_dict") is not None:
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+
+    b_np = ckpt["replay_boards"].cpu().numpy().astype(np.float32)
+    p_np = ckpt["replay_policies"].cpu().numpy().astype(np.float32)
+    v_np = ckpt["replay_values"].cpu().numpy().astype(np.float32)
+    replay_boards.clear()
+    replay_policies.clear()
+    replay_values.clear()
+    for i in range(len(b_np)):
+        replay_boards.append(b_np[i])
+        replay_policies.append(p_np[i])
+        replay_values.append(np.float32(v_np[i]))
+
+    warmstart_done = bool(ckpt.get("warmstart_done", True))
+    completed_iter = int(ckpt.get("completed_iter", 0))
+    best_eval_score = float(ckpt.get("best_eval_score", -1.0))
+    print(
+        f"[Resume] Loaded checkpoint from {candidate}: warmstart_done={warmstart_done}, "
+        f"completed_iter={completed_iter}, replay={len(replay_boards):,}, best={best_eval_score:.1f}%"
+    )
+    return warmstart_done, completed_iter, best_eval_score
+
+
 def run_training_pipeline(cfg: TrainConfig) -> OthelloSEResNet:
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     os.makedirs(cfg.output_dir, exist_ok=True)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
-    print(f"CPU cores available: {mp.cpu_count()}")
-
-    model = OthelloSEResNet(num_res_blocks=cfg.num_res_blocks, channels=cfg.channels).to(device)
-    param_count = sum(p.numel() for p in model.parameters())
-    print(f"Model: OthelloSEResNet ({cfg.num_res_blocks} blocks x {cfg.channels} ch, {param_count:,} params)")
-
     pth_path = os.path.join(cfg.output_dir, cfg.model_pth_name)
     onnx_path = os.path.join(cfg.output_dir, cfg.model_onnx_name)
+    ckpt_path = os.path.join(cfg.output_dir, cfg.checkpoint_name)
 
     replay_boards: deque[np.ndarray] = deque(maxlen=cfg.max_replay_positions)
     replay_policies: deque[np.ndarray] = deque(maxlen=cfg.max_replay_positions)
     replay_values: deque[np.ndarray] = deque(maxlen=cfg.max_replay_positions)
 
+    model = OthelloSEResNet(num_res_blocks=cfg.num_res_blocks, channels=cfg.channels)
+    param_count = sum(p.numel() for p in model.parameters())
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, cfg.alphazero_iters), eta_min=cfg.lr_min
+    )
+
+    warmstart_done, completed_iter, best_eval_score = _restore_checkpoint_if_present(
+        cfg, ckpt_path, model, optimizer, scheduler, torch.device("cpu"),
+        replay_boards, replay_policies, replay_values,
+    )
+
+    # Generate CPU warm-start data BEFORE initializing CUDA so Linux fork() stays clean in notebooks
+    w_data: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+    if not warmstart_done and cfg.warmstart_games > 0:
+        w_data = run_warmstart_generation(cfg)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
+    print(f"CPU cores available: {os.cpu_count()}")
+    print(f"Model: OthelloSEResNet ({cfg.num_res_blocks} blocks x {cfg.channels} ch, {param_count:,} params)")
+    model = model.to(device)
+    for state in optimizer.state.values():
+        for k, v in state.items():
+            if isinstance(v, torch.Tensor):
+                state[k] = v.to(device)
+
     # --- STAGE 1: Fast Alpha-Beta Teacher Warm-Start ---
-    if cfg.warmstart_games > 0:
-        w_boards, w_policies, w_values = run_warmstart_generation(cfg)
+    if w_data is not None:
+        w_boards, w_policies, w_values = w_data
         ws_opt = torch.optim.AdamW(model.parameters(), lr=cfg.warmstart_lr, weight_decay=cfg.weight_decay)
         train_on_buffer(
             model, ws_opt, w_boards, w_policies, w_values,
             epochs=cfg.warmstart_epochs, batch_size=cfg.batch_size, device=device,
         )
-        # Seed a portion of warmstart positions into initial replay buffer
         seed_keep = min(len(w_boards), cfg.max_replay_positions // 3)
         for i in range(seed_keep):
             replay_boards.append(w_boards[i])
@@ -931,15 +1076,16 @@ def run_training_pipeline(cfg: TrainConfig) -> OthelloSEResNet:
         )
         torch.save(model.state_dict(), pth_path)
         export_model_onnx(model, onnx_path)
+        warmstart_done = True
+        save_resume_checkpoint(
+            ckpt_path, model, optimizer, scheduler, warmstart_done, 0, best_eval_score,
+            replay_boards, replay_policies, replay_values,
+        )
+    elif not warmstart_done:
+        warmstart_done = True
 
     # --- STAGE 2: Batched-GPU AlphaZero Self-Play ---
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_start, weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, cfg.alphazero_iters), eta_min=cfg.lr_min
-    )
-    best_eval_score = -1.0
-
-    for it in range(1, cfg.alphazero_iters + 1):
+    for it in range(completed_iter + 1, cfg.alphazero_iters + 1):
         t_iter = time.time()
         print(f"\n[AlphaZero Iter {it}/{cfg.alphazero_iters}] Running {cfg.games_per_iter} parallel MCTS games ({cfg.mcts_sims} sims)...")
         samples = generate_self_play_games(model, cfg, device)
@@ -984,7 +1130,11 @@ def run_training_pipeline(cfg: TrainConfig) -> OthelloSEResNet:
                 export_model_onnx(model, onnx_path)
                 print(f"  Saved improved checkpoint -> {onnx_path} (composite score: {composite:.1f}%)")
 
-    # Ensure final files exist even if eval threshold didn't trigger
+        save_resume_checkpoint(
+            ckpt_path, model, optimizer, scheduler, warmstart_done, it, best_eval_score,
+            replay_boards, replay_policies, replay_values,
+        )
+
     if not os.path.exists(onnx_path):
         torch.save(model.state_dict(), pth_path)
         export_model_onnx(model, onnx_path)
@@ -992,7 +1142,5 @@ def run_training_pipeline(cfg: TrainConfig) -> OthelloSEResNet:
 
 
 if __name__ == "__main__":
-    start_method = "fork" if os.name != "nt" else "spawn"
-    mp.set_start_method(start_method, force=True)
     config = TrainConfig()
     run_training_pipeline(config)
