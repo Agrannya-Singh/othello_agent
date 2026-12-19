@@ -1,0 +1,16 @@
+{
+  "id": "agrannyasingh/t4-gpu-alphazero-bitboard-trainer",
+  "title": "T4 GPU AlphaZero + Bitboard Trainer",
+  "code_file": "t4-gpu-alphazero-bitboard-trainer.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": false,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "kaggle_kernel_id": 151333385,
+  "current_version_number": 1,
+  "url": "https://www.kaggle.com/code/agrannyasingh/t4-gpu-alphazero-bitboard-trainer",
+  "note": "Exact snapshot of the published Kaggle kernel; matches othello_alphazero_kaggle_t4.py with the leading # %% [code] cell marker."
+}

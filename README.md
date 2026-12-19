@@ -8,6 +8,7 @@ Training, evaluation, and ONNX export pipeline powering the neural network AI in
 |---|---|
 | `othello_alphazero_kaggle_t4.py` | Standalone 64-bit bitboard Othello engine, Alpha-Beta warm-start teacher + exact endgame solver, batched-GPU PUCT MCTS self-play, `OthelloSEResNet` (`6` SE-ResNet blocks × `96` channels), resumable checkpoints, Minimax benchmarks, and ONNX export |
 | `othello_alphazero_kaggle_t4.ipynb` | Ready-to-upload Kaggle GPU notebook wrapping the training pipeline and 100-game evaluation |
+| `kaggle_kernels/t4-gpu-alphazero-bitboard-trainer/` | Exact snapshot + `kernel-metadata.json` of the published [Kaggle T4 GPU AlphaZero + Bitboard Trainer](https://www.kaggle.com/code/agrannyasingh/t4-gpu-alphazero-bitboard-trainer) (`v1`, `NvidiaTeslaT4`) |
 | `othello_model_final.onnx` / `.pth` | Exported ONNX graph and PyTorch state dict |
 
 ## Training Pipeline
@@ -21,7 +22,9 @@ Training, evaluation, and ONNX export pipeline powering the neural network AI in
 ## Quick Start
 
 ### Kaggle (Recommended)
-1. Upload `othello_alphazero_kaggle_t4.ipynb` to Kaggle with **Accelerator: GPU T4**.
+Published kernel: **[T4 GPU AlphaZero + Bitboard Trainer](https://www.kaggle.com/code/agrannyasingh/t4-gpu-alphazero-bitboard-trainer)** (`agrannyasingh/t4-gpu-alphazero-bitboard-trainer`, snapshot stored in `kaggle_kernels/t4-gpu-alphazero-bitboard-trainer/`).
+
+1. Upload `othello_alphazero_kaggle_t4.ipynb` (or copy/fork the published Kaggle kernel) with **Accelerator: GPU T4**.
 2. Click **Run All** (automatically saves and resumes from `/kaggle/working/checkpoint_state.pt`).
 3. Download `/kaggle/working/othello_model_final.onnx` and place it at `Othello-Dojo/public/models/othello_model_final.onnx`.
 
